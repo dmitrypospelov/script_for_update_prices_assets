@@ -1,3 +1,4 @@
+import os
 import re
 import shutil
 import requests
@@ -7,7 +8,6 @@ from datetime import datetime
 from urllib.parse import quote
 
 from openpyxl import load_workbook
-from tkinter import Tk, filedialog
 
 
 # ============================================================
@@ -20,38 +20,69 @@ COINGECKO_URL = "https://api.coingecko.com/api/v3"
 SHEET_NAME = "Data"
 DASHBOARD_SHEET_NAME = "Dashboard"
 
-# Названия инструментов находятся в столбце A
+# Имя Excel-файла, который ищем рядом со скриптом
+TARGET_FILE_NAME = "Investments.xlsx"
+
+# Папка, откуда запущен скрипт (передаётся из .command через SCRIPT_DIR)
+SCRIPT_DIR = Path(os.environ.get("SCRIPT_DIR", ".")).resolve()
+
+# Столбец с названиями инструментов
 INSTRUMENT_COLUMN = 1
 
-# Актуальные цены записываются только в столбец D
+# Столбец для записи актуальных цен
 PRICE_COLUMN = 4
 
-# Ячейка для курса USD на листе Dashboard
+# Ячейки листа Dashboard
 USD_RATE_CELL = "C6"
-
-# Ячейка для даты обновления на листе Dashboard (текстовый формат)
 UPDATE_DATE_CELL = "C1"
+
 UPDATE_DATE_FORMAT = "%d.%m.%Y %H:%M:%S"
 
 REQUEST_TIMEOUT = 30
 
-# Создание резервной копии.
-# При True рядом с исходным файлом создаётся копия.
-# При False скрипт перезаписывает ТОЛЬКО исходный файл.
+# Создание резервной копии Excel-файла
 CREATE_BACKUP = False
 
-# КРИПТОВАЛЮТЫ — ТОЛЬКО В РУБЛЯХ
+# Валюта криптовалют
 CRYPTO_CURRENCY = "rub"
 
 
 # ============================================================
-# HTTP-СЕССИЯ
+# SSL И HTTP-СЕССИИ
 # ============================================================
 
+# Путь к проверенному хранилищу сертификатов MOEX
+MOEX_CERTIFICATE = Path.home() / "moex_bundle_2024.pem"
+
+# Принудительно выставляем переменную окружения на этот бандл.
+# Присваивание (а не setdefault) нужно, чтобы внешняя среда
+# (например, .command) не подсунула неверный путь.
+os.environ["REQUESTS_CA_BUNDLE"] = str(MOEX_CERTIFICATE)
+
+# Проверяем наличие файла сертификатов
+if not MOEX_CERTIFICATE.is_file():
+    raise FileNotFoundError(
+        f"Не найден файл сертификатов MOEX:\n"
+        f"{MOEX_CERTIFICATE}\n"
+        "Проверь расположение файла."
+    )
+
+print(f"Сертификат MOEX: {MOEX_CERTIFICATE}")
+
+# Отдельная сессия для Московской биржи
+moex_session = requests.Session()
+
+moex_session.verify = str(MOEX_CERTIFICATE)
+
+moex_session.headers.update({
+    "User-Agent": "InvestmentPortfolioUpdater/4.0"
+})
+
+# Отдельная сессия для CoinGecko и ЦБ РФ
 session = requests.Session()
 
 session.headers.update({
-    "User-Agent": "InvestmentPortfolioUpdater/3.0"
+    "User-Agent": "InvestmentPortfolioUpdater/4.0"
 })
 
 
@@ -157,9 +188,11 @@ def normalize_name(name):
     )
 
 
-def get_json(url, params=None):
+def get_json(url, params=None, http_session=None):
 
-    response = session.get(
+    client = http_session or session
+
+    response = client.get(
         url,
         params=params,
         timeout=REQUEST_TIMEOUT
@@ -168,6 +201,32 @@ def get_json(url, params=None):
     response.raise_for_status()
 
     return response.json()
+
+
+# ============================================================
+# ПОИСК EXCEL-ФАЙЛА В ПАПКЕ СКРИПТА
+# ============================================================
+
+def find_excel_file():
+
+    target = SCRIPT_DIR / TARGET_FILE_NAME
+
+    if target.exists() and target.is_file():
+        return target
+
+    # Fallback: ищем без учёта регистра
+    try:
+        for candidate in SCRIPT_DIR.iterdir():
+            if (
+                candidate.is_file()
+                and candidate.suffix.lower() == ".xlsx"
+                and candidate.name.lower() == TARGET_FILE_NAME.lower()
+            ):
+                return candidate
+    except Exception:
+        pass
+
+    return None
 
 
 # ============================================================
@@ -196,9 +255,7 @@ def get_crypto_id(name):
 
     data = get_json(
         f"{COINGECKO_URL}/search",
-        params={
-            "query": name
-        }
+        params={"query": name}
     )
 
     coins = data.get("coins", [])
@@ -244,9 +301,7 @@ def get_crypto_price(name):
     crypto_id = get_crypto_id(name)
 
     if not crypto_id:
-
         print(f"[КРИПТО] {name}: монета не найдена")
-
         return None
 
     data = get_json(
@@ -295,7 +350,8 @@ def get_stock_price(ticker):
             "iss.meta": "off",
             "iss.only": "marketdata",
             "marketdata.columns": "SECID,LAST"
-        }
+        },
+        http_session=moex_session
     )
 
     marketdata = data.get("marketdata", {})
@@ -343,7 +399,8 @@ def search_ofz(name):
             "q": bond_number,
             "iss.meta": "off",
             "iss.only": "securities"
-        }
+        },
+        http_session=moex_session
     )
 
     block = data.get("securities", {})
@@ -357,17 +414,9 @@ def search_ofz(name):
 
         security = dict(zip(columns, row))
 
-        secid = str(
-            security.get("SECID") or ""
-        ).upper()
-
-        shortname = str(
-            security.get("SHORTNAME") or ""
-        ).upper()
-
-        fullname = str(
-            security.get("NAME") or ""
-        ).upper()
+        secid = str(security.get("SECID") or "").upper()
+        shortname = str(security.get("SHORTNAME") or "").upper()
+        fullname = str(security.get("NAME") or "").upper()
 
         description = shortname + " " + fullname
 
@@ -422,7 +471,8 @@ def get_ofz_price(name):
             "iss.only": "marketdata,securities",
             "marketdata.columns": "LAST",
             "securities.columns": "FACEVALUE"
-        }
+        },
+        http_session=moex_session
     )
 
     marketdata = data.get("marketdata", {})
@@ -453,11 +503,7 @@ def get_ofz_price(name):
         print(f"[ОФЗ] Недостаточно данных: {name}")
         return None
 
-    price_rub = (
-        float(price_percent)
-        * float(facevalue)
-        / 100
-    )
+    price_rub = float(price_percent) * float(facevalue) / 100
 
     return round(price_rub, 2)
 
@@ -472,12 +518,7 @@ def is_ofz(instrument):
 
     return (
         "ОФЗ" in name
-        or bool(
-            re.search(
-                r"\bSU[A-Z0-9]+\b",
-                name
-            )
-        )
+        or bool(re.search(r"\bSU[A-Z0-9]+\b", name))
     )
 
 
@@ -504,7 +545,6 @@ def get_usd_rate():
         data = get_json(url)
 
         valute = data.get("Valute", {})
-
         usd = valute.get("USD")
 
         if not usd:
@@ -522,7 +562,6 @@ def get_usd_rate():
     except Exception as error:
 
         print(f"[КУРС USD] Ошибка получения курса: {error}")
-
         return None
 
 
@@ -534,9 +573,7 @@ def create_backup(path):
 
     path = Path(path).resolve()
 
-    timestamp = datetime.now().strftime(
-        "%Y%m%d_%H%M%S"
-    )
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
     backup_path = path.with_name(
         f"{path.stem}_backup_{timestamp}{path.suffix}"
@@ -545,28 +582,6 @@ def create_backup(path):
     shutil.copy2(path, backup_path)
 
     return backup_path
-
-
-# ============================================================
-# ВЫБОР EXCEL-ФАЙЛА
-# ============================================================
-
-def select_file():
-
-    root = Tk()
-    root.withdraw()
-    root.attributes("-topmost", True)
-
-    path = filedialog.askopenfilename(
-        title="Выбери инвестиционный Excel-файл",
-        filetypes=[
-            ("Excel files", "*.xlsx")
-        ]
-    )
-
-    root.destroy()
-
-    return path
 
 
 # ============================================================
@@ -579,19 +594,23 @@ def main():
     print(" ОБНОВЛЕНИЕ ИНВЕСТИЦИОННОГО ПОРТФЕЛЯ")
     print("======================================")
 
-    print("Криптовалюты: RUB")
-    print("Акции: RUB")
-    print("ОФЗ: RUB")
-
+    print(f"Папка скрипта: {SCRIPT_DIR}")
+    print(f"Ищем файл:     {TARGET_FILE_NAME}")
     print("======================================\n")
 
-    path = select_file()
+    path = find_excel_file()
 
     if not path:
-        print("Файл не выбран.")
+
+        print(
+            f"ОШИБКА: файл {TARGET_FILE_NAME} "
+            f"не найден в папке {SCRIPT_DIR}"
+        )
         return
 
-    original_path = Path(path).resolve()
+    original_path = path.resolve()
+
+    print(f"Файл найден: {original_path}\n")
 
     try:
 
@@ -651,10 +670,7 @@ def main():
 
                 updated_ofz += 1
 
-                print(
-                    f"[ОФЗ] {instrument}: "
-                    f"{price:.2f} RUB"
-                )
+                print(f"[ОФЗ] {instrument}: {price:.2f} RUB")
 
             # КРИПТОВАЛЮТЫ
 
@@ -668,10 +684,7 @@ def main():
 
                 updated_crypto += 1
 
-                print(
-                    f"[КРИПТО] {instrument}: "
-                    f"{price:,.4f} RUB"
-                )
+                print(f"[КРИПТО] {instrument}: {price:,.4f} RUB")
 
             # АКЦИИ
 
@@ -691,12 +704,9 @@ def main():
 
                 updated_stocks += 1
 
-                print(
-                    f"[АКЦИЯ] {instrument}: "
-                    f"{price:.4f} RUB"
-                )
+                print(f"[АКЦИЯ] {instrument}: {price:.4f} RUB")
 
-            # ЗАПИСЫВАЕМ ТОЛЬКО В СТОЛБЕЦ D
+            # Запись цены только в столбец D
 
             cell = ws.cell(
                 row=row,
@@ -708,18 +718,12 @@ def main():
 
         except requests.RequestException as error:
 
-            print(
-                f"[ИНТЕРНЕТ] {instrument}: {error}"
-            )
-
+            print(f"[ИНТЕРНЕТ] {instrument}: {error}")
             failed += 1
 
         except Exception as error:
 
-            print(
-                f"[ОШИБКА] {instrument}: {error}"
-            )
-
+            print(f"[ОШИБКА] {instrument}: {error}")
             failed += 1
 
     # ========================================================
@@ -730,43 +734,56 @@ def main():
 
         dashboard_ws = wb[DASHBOARD_SHEET_NAME]
 
-        # --- Курс USD в C6 ---
+        # Получение курса USD
 
         usd_rate = get_usd_rate()
 
         if usd_rate is not None:
 
             dashboard_ws[USD_RATE_CELL] = usd_rate
+
             dashboard_ws[USD_RATE_CELL].number_format = '#,##0.00 "₽"'
 
             print(
                 f"\n[КУРС USD] {usd_rate:.2f} RUB "
-                f"записан в {DASHBOARD_SHEET_NAME}!{USD_RATE_CELL}"
+                f"записан в "
+                f"{DASHBOARD_SHEET_NAME}!{USD_RATE_CELL}"
             )
 
         else:
 
-            print("\n[КУРС USD] Не удалось получить курс, ячейка не обновлена.")
+            print(
+                "\n[КУРС USD] Не удалось получить курс. "
+                "Ячейка не обновлена."
+            )
 
-        # --- Дата обновления в C1 (текст) ---
+        # Запись даты и времени обновления
 
         update_date = datetime.now().strftime(UPDATE_DATE_FORMAT)
 
         dashboard_ws[UPDATE_DATE_CELL] = update_date
-        dashboard_ws[UPDATE_DATE_CELL].number_format = "@"  # текстовый формат
+
+        dashboard_ws[UPDATE_DATE_CELL].number_format = "@"
 
         print(
-            f"[ДАТА] {update_date} "
-            f"записана в {DASHBOARD_SHEET_NAME}!{UPDATE_DATE_CELL}"
+            f"[ДАТА] {update_date} записана в "
+            f"{DASHBOARD_SHEET_NAME}!{UPDATE_DATE_CELL}"
         )
 
     else:
 
-        print(f"\n[КУРС USD] Лист {DASHBOARD_SHEET_NAME} не найден, курс не обновлён.")
-        print(f"[ДАТА] Лист {DASHBOARD_SHEET_NAME} не найден, дата не записана.")
+        print(
+            f"\n[КУРС USD] Лист {DASHBOARD_SHEET_NAME} "
+            "не найден, курс не обновлён."
+        )
+
+        print(
+            f"[ДАТА] Лист {DASHBOARD_SHEET_NAME} "
+            "не найден, дата не записана."
+        )
 
     # ========================================================
-    # СОХРАНЕНИЕ В ТОТ ЖЕ ФАЙЛ, КОТОРЫЙ БЫЛ ОТКРЫТ
+    # СОХРАНЕНИЕ EXCEL-ФАЙЛА
     # ========================================================
 
     try:
@@ -785,15 +802,15 @@ def main():
         print(f"\nОшибка сохранения: {error}")
         return
 
+    finally:
+
+        wb.close()
+
     # ========================================================
     # ИТОГОВЫЙ ОТЧЁТ
     # ========================================================
 
-    total = (
-        updated_stocks
-        + updated_ofz
-        + updated_crypto
-    )
+    total = updated_stocks + updated_ofz + updated_crypto
 
     print("\n======================================")
     print("              РЕЗУЛЬТАТ")
@@ -810,16 +827,9 @@ def main():
 
     print("--------------------------------------")
 
-    print("Валюта криптовалют: RUB")
-    print("Обновлялся только столбец D.")
-    print("Курс USD обновлён на Dashboard!C6.")
-    print("Дата обновления записана на Dashboard!C1.")
     print("Исходный файл перезаписан.")
-
     print("--------------------------------------")
-
     print(f"Файл: {original_path}")
-
     print("======================================\n")
 
 
@@ -828,4 +838,13 @@ def main():
 # ============================================================
 
 if __name__ == "__main__":
-    main()
+
+    try:
+        main()
+
+    except KeyboardInterrupt:
+        print("\nОбновление прервано пользователем.")
+
+    finally:
+        moex_session.close()
+        session.close()
